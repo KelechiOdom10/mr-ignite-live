@@ -24,6 +24,25 @@ export class LiquipediaHttpError extends Error {
 
 export class LiquipediaRateLimitedError extends LiquipediaHttpError {
   override name = "LiquipediaRateLimitedError";
+  constructor(
+    action: string,
+    readonly retryAfterMs: number | null,
+    readonly body: string,
+  ) {
+    super(429, action);
+  }
+}
+
+const RATE_LIMIT_BODY_CHARS = 300;
+
+function parseRetryAfter(header: string | null, now: number): number | null {
+  if (header === null || header.trim() === "") return null;
+  const seconds = Number(header);
+
+  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+  const at = Date.parse(header);
+
+  return Number.isNaN(at) ? null : Math.max(0, at - now);
 }
 
 export class LiquipediaApiError extends Error {
@@ -156,7 +175,14 @@ export function createLiquipediaClient(options: LiquipediaClientOptions = {}) {
       signal: AbortSignal.timeout(timeoutMs),
     });
 
-    if (res.status === 429) throw new LiquipediaRateLimitedError(res.status, action);
+    if (res.status === 429) {
+      const body = (await res.text()).slice(0, RATE_LIMIT_BODY_CHARS);
+      throw new LiquipediaRateLimitedError(
+        action,
+        parseRetryAfter(res.headers.get("Retry-After"), now()),
+        body,
+      );
+    }
 
     if (!res.ok) throw new LiquipediaHttpError(res.status, action);
 

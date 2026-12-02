@@ -150,6 +150,37 @@ describe("createLiquipediaClient", () => {
     await expect(downCall).rejects.not.toBeInstanceOf(LiquipediaRateLimitedError);
   });
 
+  it.each([
+    ["seconds", "120", 120_000],
+    ["an HTTP date", "Wed, 02 Dec 2026 21:05:00 GMT", 300_000],
+    ["nothing", null, null],
+  ])(
+    "keeps the Retry-After and body of a 429 so the log says how long to wait, given %s",
+    async (_form, header, expected) => {
+      const limited = fakeFetch(
+        () =>
+          new Response("Too many requests", {
+            status: 429,
+            headers: header === null ? {} : { "Retry-After": header },
+          }),
+      ).fetchImpl;
+
+      const call = createLiquipediaClient({
+        fetch: limited,
+        wait: noWait,
+        now: () => Date.parse("2026-12-02T21:00:00Z"),
+      })
+        .startRun(unlimited)
+        .fetchRevisions(["MR Ignite/2026/Grand Finals"]);
+
+      await expect(call).rejects.toMatchObject({
+        status: 429,
+        retryAfterMs: expected,
+        body: "Too many requests",
+      });
+    },
+  );
+
   it("rejects a response with an unexpected shape instead of trusting it", async () => {
     const { fetchImpl } = fakeFetch(json({ query: { allpages: "nope" } }));
 

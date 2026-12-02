@@ -58,6 +58,8 @@ export function fakeClock(startIso: string): Clock {
 export interface FakeLiquipediaSettings {
   latencyMs: number;
   images: Record<string, string>;
+  /** Answer every request with HTTP 429, as Liquipedia answered the Worker on 2 December. */
+  rateLimit: { retryAfter: string | null } | null;
 }
 
 export interface LiquipediaRequest {
@@ -85,11 +87,20 @@ export function fakeLiquipedia({
 
   const requests: LiquipediaRequest[] = [];
 
-  const settings: FakeLiquipediaSettings = { latencyMs: 0, images: {} };
+  const settings: FakeLiquipediaSettings = { latencyMs: 0, images: {}, rateLimit: null };
 
   const titlesOf = (params: URLSearchParams) => (params.get("titles") ?? "").split("|");
 
   function respond(params: URLSearchParams): Response {
+    if (settings.rateLimit) {
+      const { retryAfter } = settings.rateLimit;
+
+      return new Response("", {
+        status: 429,
+        headers: retryAfter ? { "Retry-After": retryAfter } : {},
+      });
+    }
+
     if (params.get("action") === "expandtemplates")
       return Response.json(liquipediaFixture("teamshort.json"));
 

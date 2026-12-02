@@ -19,6 +19,7 @@ import {
 } from "../../test/fakeMrvl";
 import { memoryKvStore } from "../../test/memoryKv";
 import type { KvKey, KvStore } from "./kv";
+import { LiquipediaPausedError } from "./liquipediaBackoff";
 import { syncOnce } from "./run";
 import { readStored } from "./snapshot";
 import { STATS_INDEX_KEY, statsKey } from "./stats";
@@ -504,5 +505,101 @@ describe("syncOnce on match day", () => {
       "stats-index:v2": 1,
       "stats-backfill-misses:v1": 1,
     });
+  });
+});
+
+describe("syncOnce when Liquipedia rate limits the Worker", () => {
+  async function rateLimitedDay(retryAfter: string | null = null) {
+    const day = matchDay();
+    await day.sync();
+    day.liquipedia.settings.rateLimit = { retryAfter };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    return { day, warn };
+  }
+
+  async function attemptTimes(day: ReturnType<typeof matchDay>, minutes: number) {
+    const from = day.liquipedia.requests.length;
+
+    for (let run = 0; run < minutes; run++) await day.sync();
+
+    return day.liquipedia.requests.slice(from).map((r) => r.at);
+  }
+
+  it("keeps the stored scores and resolves instead of throwing on the 429 the cron hit on 2 December", async () => {
+    const { day, warn } = await rateLimitedDay();
+    const before = await readStored(day.store);
+
+    try {
+      const outcome = await day.sync();
+
+      expect(outcome.changed).toBe(false);
+      expect(outcome.liquipediaPausedUntil).not.toBeNull();
+      expect(await readStored(day.store)).toEqual(before);
+      expect(warn).toHaveBeenCalledWith(
+        "Liquipedia rate limited the sync; pausing Liquipedia requests",
+        expect.objectContaining({ action: "query", strikes: 1, retryAfterMs: null }),
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("sends nothing to Liquipedia during the pause, then doubles the pause on another 429", async () => {
+    const { day, warn } = await rateLimitedDay();
+
+    try {
+      const attempts = await attemptTimes(day, 12);
+      const [first = 0, second = 0, third = 0] = attempts;
+
+      expect(attempts).toHaveLength(3);
+      expect(second - first).toBeGreaterThanOrEqual(2 * 60_000);
+      expect(second - first).toBeLessThan(4 * 60_000);
+      expect(third - second).toBeGreaterThanOrEqual(4 * 60_000);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("waits out a Retry-After longer than its own pause", async () => {
+    const { day, warn } = await rateLimitedDay("900");
+
+    try {
+      const [first = 0, second = 0] = await attemptTimes(day, 18);
+
+      expect(second - first).toBeGreaterThanOrEqual(900_000);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("fails rather than saving an empty site when the limit hits before any snapshot exists", async () => {
+    const day = matchDay();
+    day.liquipedia.settings.rateLimit = { retryAfter: null };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    try {
+      await expect(day.sync()).rejects.toBeInstanceOf(LiquipediaPausedError);
+      await expect(day.sync()).rejects.toBeInstanceOf(LiquipediaPausedError);
+      expect(day.liquipedia.requests).toHaveLength(1);
+      expect(await readStored(day.store)).toBeNull();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("picks Liquipedia's edits up again once the limit lifts", async () => {
+    const { day, warn } = await rateLimitedDay();
+
+    try {
+      await day.sync();
+      day.liquipedia.settings.rateLimit = null;
+      day.liquipedia.revids[AMERICAS] = 60101;
+      await attemptTimes(day, 3);
+
+      expect((await readStored(day.store))?.pages[AMERICAS]?.revid).toBe(60101);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
