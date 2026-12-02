@@ -5,7 +5,6 @@ import type { MrvlClient } from "@/mrvl/client";
 import { refreshHeroMatrix } from "./heroMatrix";
 import type { KvStore } from "./kv";
 import {
-  type LiquipediaBackoff,
   LiquipediaPausedError,
   nextLiquipediaBackoff,
   readLiquipediaBackoff,
@@ -64,7 +63,6 @@ const NO_LIQUIPEDIA_CHANGES: LiquipediaChanges = {
 async function liquipediaOrBackOff(
   deps: SyncDeps,
   prev: StoredSnapshot,
-  backoff: LiquipediaBackoff | null,
 ): Promise<{ changes: LiquipediaChanges; pausedUntil: number | null }> {
   try {
     const changes = await fetchLiquipediaChanges({
@@ -80,7 +78,8 @@ async function liquipediaOrBackOff(
   } catch (error) {
     if (!(error instanceof LiquipediaRateLimitedError)) throw error;
     const now = deps.now();
-    const next = nextLiquipediaBackoff(backoff, now, error.retryAfterMs);
+    const latest = await readLiquipediaBackoff(deps.store);
+    const next = nextLiquipediaBackoff(latest, now, error.retryAfterMs);
     await writeLiquipediaBackoff(deps.store, next, now);
     console.warn("Liquipedia rate limited the sync; pausing Liquipedia requests", {
       action: error.action,
@@ -128,7 +127,7 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncOutcome> {
   const { changes: liquipedia, pausedUntil } =
     backoff && deps.now() < backoff.until
       ? { changes: NO_LIQUIPEDIA_CHANGES, pausedUntil: backoff.until }
-      : await liquipediaOrBackOff(deps, prev, backoff);
+      : await liquipediaOrBackOff(deps, prev);
 
   if (pausedUntil !== null && stored === null) throw new LiquipediaPausedError(pausedUntil);
 

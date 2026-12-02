@@ -36,13 +36,11 @@ export class LiquipediaRateLimitedError extends LiquipediaHttpError {
 const RATE_LIMIT_BODY_CHARS = 300;
 
 function parseRetryAfter(header: string | null, now: number): number | null {
-  if (header === null || header.trim() === "") return null;
-  const seconds = Number(header);
+  if (header === null) return null;
+  const trimmed = header.trim();
+  const ms = /^\d+$/.test(trimmed) ? Number(trimmed) * 1000 : Date.parse(trimmed) - now;
 
-  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
-  const at = Date.parse(header);
-
-  return Number.isNaN(at) ? null : Math.max(0, at - now);
+  return Number.isNaN(new Date(now + ms).getTime()) ? null : Math.max(0, ms);
 }
 
 export class LiquipediaApiError extends Error {
@@ -176,11 +174,12 @@ export function createLiquipediaClient(options: LiquipediaClientOptions = {}) {
     });
 
     if (res.status === 429) {
-      const body = (await res.text()).slice(0, RATE_LIMIT_BODY_CHARS);
+      const retryAfterMs = parseRetryAfter(res.headers.get("Retry-After"), now());
+      const body = await res.text().catch(() => "");
       throw new LiquipediaRateLimitedError(
         action,
-        parseRetryAfter(res.headers.get("Retry-After"), now()),
-        body,
+        retryAfterMs,
+        body.slice(0, RATE_LIMIT_BODY_CHARS),
       );
     }
 

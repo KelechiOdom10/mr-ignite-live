@@ -38,7 +38,9 @@ export function nextLiquipediaBackoff(
   const strikes = prev && now - prev.until < STRIKE_MEMORY_MS ? prev.strikes + 1 : 1;
   const pauseMs = Math.min(FIRST_PAUSE_MS * 2 ** (strikes - 1), MAX_PAUSE_MS);
 
-  return { until: now + Math.max(pauseMs, retryAfterMs ?? 0), strikes };
+  const until = now + Math.max(pauseMs, retryAfterMs ?? 0);
+
+  return { until: Math.max(until, prev?.until ?? 0), strikes };
 }
 
 export async function writeLiquipediaBackoff(

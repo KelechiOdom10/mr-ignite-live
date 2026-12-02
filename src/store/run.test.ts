@@ -513,9 +513,8 @@ describe("syncOnce when Liquipedia rate limits the Worker", () => {
     const day = matchDay();
     await day.sync();
     day.liquipedia.settings.rateLimit = { retryAfter };
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 
-    return { day, warn };
+    return day;
   }
 
   async function attemptTimes(day: ReturnType<typeof matchDay>, minutes: number) {
@@ -526,8 +525,12 @@ describe("syncOnce when Liquipedia rate limits the Worker", () => {
     return day.liquipedia.requests.slice(from).map((r) => r.at);
   }
 
+  const MINUTE = 60_000;
+  const CRON_SLACK = MINUTE + 5_000;
+
   it("keeps the stored scores and resolves instead of throwing on the 429 the cron hit on 2 December", async () => {
-    const { day, warn } = await rateLimitedDay();
+    const day = await rateLimitedDay();
+    const warn = vi.spyOn(console, "warn");
     const before = await readStored(day.store);
 
     try {
@@ -545,61 +548,48 @@ describe("syncOnce when Liquipedia rate limits the Worker", () => {
     }
   });
 
-  it("sends nothing to Liquipedia during the pause, then doubles the pause on another 429", async () => {
-    const { day, warn } = await rateLimitedDay();
+  it("sends nothing to Liquipedia for 2 minutes, then 4 after another 429, while mrvl keeps going", async () => {
+    const day = await rateLimitedDay();
+    const mrvlBefore = day.mrvl.requests.length;
+    const [first = 0, second = 0, third = 0, ...rest] = await attemptTimes(day, 8);
 
-    try {
-      const attempts = await attemptTimes(day, 12);
-      const [first = 0, second = 0, third = 0] = attempts;
-
-      expect(attempts).toHaveLength(3);
-      expect(second - first).toBeGreaterThanOrEqual(2 * 60_000);
-      expect(second - first).toBeLessThan(4 * 60_000);
-      expect(third - second).toBeGreaterThanOrEqual(4 * 60_000);
-    } finally {
-      warn.mockRestore();
-    }
+    expect(rest).toEqual([]);
+    expect(second - first).toBeGreaterThanOrEqual(2 * MINUTE);
+    expect(second - first).toBeLessThan(2 * MINUTE + CRON_SLACK);
+    expect(third - second).toBeGreaterThanOrEqual(4 * MINUTE);
+    expect(third - second).toBeLessThan(4 * MINUTE + CRON_SLACK);
+    expect(day.mrvl.requests.length).toBeGreaterThan(mrvlBefore);
   });
 
-  it("waits out a Retry-After longer than its own pause", async () => {
-    const { day, warn } = await rateLimitedDay("900");
+  it.each([
+    ["15 minutes", "900", 15 * MINUTE],
+    ["two hours, past its own one-hour cap", "7200", 120 * MINUTE],
+  ])("waits out a Retry-After of %s", async (_label, header, waitMs) => {
+    const day = await rateLimitedDay(header);
+    const [first = 0, second = 0] = await attemptTimes(day, waitMs / MINUTE + 3);
 
-    try {
-      const [first = 0, second = 0] = await attemptTimes(day, 18);
-
-      expect(second - first).toBeGreaterThanOrEqual(900_000);
-    } finally {
-      warn.mockRestore();
-    }
+    expect(second - first).toBeGreaterThanOrEqual(waitMs);
+    expect(second - first).toBeLessThan(waitMs + CRON_SLACK);
   });
 
   it("fails rather than saving an empty site when the limit hits before any snapshot exists", async () => {
     const day = matchDay();
     day.liquipedia.settings.rateLimit = { retryAfter: null };
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 
-    try {
-      await expect(day.sync()).rejects.toBeInstanceOf(LiquipediaPausedError);
-      await expect(day.sync()).rejects.toBeInstanceOf(LiquipediaPausedError);
-      expect(day.liquipedia.requests).toHaveLength(1);
-      expect(await readStored(day.store)).toBeNull();
-    } finally {
-      warn.mockRestore();
-    }
+    await expect(day.sync()).rejects.toBeInstanceOf(LiquipediaPausedError);
+    await expect(day.sync()).rejects.toBeInstanceOf(LiquipediaPausedError);
+    expect(day.liquipedia.requests).toHaveLength(1);
+    expect(await readStored(day.store)).toBeNull();
   });
 
   it("picks Liquipedia's edits up again once the limit lifts", async () => {
-    const { day, warn } = await rateLimitedDay();
+    const day = await rateLimitedDay();
 
-    try {
-      await day.sync();
-      day.liquipedia.settings.rateLimit = null;
-      day.liquipedia.revids[AMERICAS] = 60101;
-      await attemptTimes(day, 3);
+    await day.sync();
+    day.liquipedia.settings.rateLimit = null;
+    day.liquipedia.revids[AMERICAS] = 60101;
+    await attemptTimes(day, 3);
 
-      expect((await readStored(day.store))?.pages[AMERICAS]?.revid).toBe(60101);
-    } finally {
-      warn.mockRestore();
-    }
+    expect((await readStored(day.store))?.pages[AMERICAS]?.revid).toBe(60101);
   });
 });
