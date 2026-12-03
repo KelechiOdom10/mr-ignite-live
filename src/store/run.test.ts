@@ -545,6 +545,7 @@ describe("syncOnce when Liquipedia rate limits the Worker", () => {
           trigger: "rate-limited",
           action: "query",
           strikes: 1,
+          retryAfterPresent: false,
           retryAfter: "absent",
         }),
       );
@@ -579,6 +580,10 @@ describe("syncOnce when Liquipedia rate limits the Worker", () => {
 
   it("logs the Retry-After Liquipedia sent, so a present header reads differently from an absent one", async () => {
     const day = await rateLimitedDay("900");
+    day.liquipedia.settings.rateLimit = {
+      retryAfter: "900",
+      page: '<div class="reason">Too many requests from this IP.</div>',
+    };
     const warn = vi.spyOn(console, "warn");
 
     try {
@@ -586,7 +591,12 @@ describe("syncOnce when Liquipedia rate limits the Worker", () => {
 
       expect(warn).toHaveBeenCalledWith(
         "Pausing Liquipedia requests",
-        expect.objectContaining({ retryAfter: "900", retryAfterMs: 900_000 }),
+        expect.objectContaining({
+          retryAfterPresent: true,
+          retryAfter: "900",
+          retryAfterMs: 900_000,
+          reason: "Too many requests from this IP.",
+        }),
       );
     } finally {
       warn.mockRestore();
@@ -610,10 +620,12 @@ describe("syncOnce when Liquipedia rate limits the Worker", () => {
 
       day.liquipedia.settings.timeout = false;
       day.liquipedia.settings.rateLimit = { retryAfter: null };
-      const [first = 0, ...rest] = await attemptTimes(day, 4);
+      const timedOutAt = day.liquipedia.requests.at(-1)?.at ?? 0;
+      const [next = 0, ...rest] = await attemptTimes(day, 4);
 
       expect(rest).toEqual([]);
-      expect(first).toBeGreaterThan(0);
+      expect(next - timedOutAt).toBeGreaterThanOrEqual(2 * MINUTE);
+      expect(next - timedOutAt).toBeLessThan(2 * MINUTE + CRON_SLACK);
       expect(warn).toHaveBeenLastCalledWith(
         "Pausing Liquipedia requests",
         expect.objectContaining({ trigger: "rate-limited", strikes: 2 }),

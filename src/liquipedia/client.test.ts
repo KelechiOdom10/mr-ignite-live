@@ -188,27 +188,51 @@ describe("createLiquipediaClient", () => {
   const RATE_LIMITED_PAGE_START =
     '<!DOCTYPE HTML><title>Rate Limited - Liquipedia</title><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><style type=text/css>body{margin:40px auto;max-width:700px;line-height:1.6;font-size:18px;color:#444;padding:0 10px}h1{line-height:1.2}.reason{display:none}</style>';
 
+  function rateLimitedPage(after: string) {
+    return `${RATE_LIMITED_PAGE_START}<h1>Rate Limited</h1><p>Please slow down.</p>${after}`;
+  }
+
+  function reasonOf(page: string, headers: Record<string, string> = {}) {
+    const limited = fakeFetch(() => new Response(page, { status: 429, headers })).fetchImpl;
+
+    return createLiquipediaClient({ fetch: limited, wait: noWait })
+      .startRun(unlimited)
+      .fetchRevisions(["MR Ignite/2026/Grand Finals"]);
+  }
+
   it.each([
     ["a quoted class", '<div class="reason">\n  Too many requests\n  from this IP.  </div>'],
+    ["an unquoted class", "<p class=reason>Too many requests <b>from this IP.</b></p>"],
+    ["one class among several", "<div class='small reason'>Too many requests from this IP.</div>"],
     [
-      "an unquoted class beside others",
-      "<p class=small reason>Too many requests <b>from this IP.</b></p>",
+      "decoys before it",
+      '<!-- <div class="reason">old</div> --><span data-class="reason">no</span><i class="not-reason">no</i><div class="reason">Too many requests from this IP.</div>',
     ],
   ])(
-    "logs the .reason text from Liquipedia's Rate Limited page, not its styles, given %s",
+    "reads the .reason text, not the styles, from a synthetic page on the recorded start, given %s",
     async (_markup, reasonElement) => {
-      const page = `${RATE_LIMITED_PAGE_START}<h1>Rate Limited</h1><p>Please slow down.</p>${reasonElement}`;
-      const limited = fakeFetch(() => new Response(page, { status: 429 })).fetchImpl;
-
-      const call = createLiquipediaClient({ fetch: limited, wait: noWait })
-        .startRun(unlimited)
-        .fetchRevisions(["MR Ignite/2026/Grand Finals"]);
-
-      await expect(call).rejects.toMatchObject({ reason: "Too many requests from this IP." });
+      await expect(reasonOf(rateLimitedPage(reasonElement))).rejects.toMatchObject({
+        reason: "Too many requests from this IP.",
+      });
     },
   );
 
-  it("times out reading a body that stalls, as a timeout rather than a parse failure", async () => {
+  it("falls back to the page's words without its styles when it has no .reason element", async () => {
+    await expect(reasonOf(rateLimitedPage(""))).rejects.toMatchObject({
+      reason: "Rate Limited - Liquipedia Rate Limited Please slow down.",
+    });
+  });
+
+  it("reads only the start of a huge 429 page and still keeps its Retry-After", async () => {
+    const page = rateLimitedPage(`${"x ".repeat(20_000)}<div class="reason">Too far down.</div>`);
+    const call = reasonOf(page, { "Retry-After": "120" });
+
+    await expect(call).rejects.toBeInstanceOf(LiquipediaRateLimitedError);
+    await expect(call).rejects.toMatchObject({ retryAfter: "120", retryAfterMs: 120_000 });
+    await expect(call).rejects.not.toMatchObject({ reason: "Too far down." });
+  });
+
+  it("classifies a timeout while reading the body as a timeout, not a parse failure", async () => {
     const stalled = new ReadableStream({
       start(controller) {
         controller.error(

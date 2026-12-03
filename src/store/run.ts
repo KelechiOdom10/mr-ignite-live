@@ -70,6 +70,7 @@ function slowDownDetails(error: LiquipediaRateLimitedError | LiquipediaTimeoutEr
   return {
     trigger: "rate-limited",
     action: error.action,
+    retryAfterPresent: error.retryAfter !== null,
     retryAfter: error.retryAfter ?? "absent",
     retryAfterMs: error.retryAfterMs,
     reason: error.reason,

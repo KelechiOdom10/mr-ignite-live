@@ -59,7 +59,7 @@ export interface FakeLiquipediaSettings {
   latencyMs: number;
   images: Record<string, string>;
   /** Answer every request with HTTP 429, as Liquipedia answered the Worker on 2 December. */
-  rateLimit: { retryAfter: string | null } | null;
+  rateLimit: { retryAfter: string | null; page?: string } | null;
   /** Never answer, as one request did right after the first pause on 3 December. */
   timeout: boolean;
 }
@@ -100,9 +100,9 @@ export function fakeLiquipedia({
 
   function respond(params: URLSearchParams): Response {
     if (settings.rateLimit) {
-      const { retryAfter } = settings.rateLimit;
+      const { retryAfter, page = "" } = settings.rateLimit;
 
-      return new Response("", {
+      return new Response(page, {
         status: 429,
         headers: retryAfter ? { "Retry-After": retryAfter } : {},
       });

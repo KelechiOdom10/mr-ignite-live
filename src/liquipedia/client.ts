@@ -42,22 +42,64 @@ export class LiquipediaTimeoutError extends Error {
 }
 
 const REASON_CHARS = 300;
+const RATE_LIMIT_PAGE_BYTES = 16_384;
+
+async function readPrefix(res: Response, maxBytes: number): Promise<string> {
+  const reader = res.body?.getReader();
+
+  if (!reader) return "";
+  const decoder = new TextDecoder();
+  let text = "";
+  let bytes = 0;
+
+  try {
+    while (bytes < maxBytes) {
+      const { done, value } = await reader.read();
+
+      if (done) break;
+      const kept = value.subarray(0, maxBytes - bytes);
+      bytes += kept.byteLength;
+      text += decoder.decode(kept, { stream: true });
+    }
+
+    return text;
+  } catch {
+    return text;
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
 
 function pageText(html: string): string {
   return html
-    .replace(/<(style|script)\b[\s\S]*?<\/\1>/gi, " ")
+    .replace(/<(style|script)\b[^>]*>[^<]*(?:<(?!\/\1)[^<]*)*<\/\1>/gi, " ")
     .replace(/<[^>]*>/g, " ")
     .replace(/\s+/g, " ")
     .trim();
 }
 
-function rateLimitReason(html: string): string | null {
-  const element =
-    /<([a-z][a-z0-9]*)\b[^>]*\bclass\s*=\s*["']?[^"'>]*\breason\b[^>]*>([\s\S]*?)<\/\1>/i.exec(
-      html,
-    );
+function hasReasonClass(attributes: string): boolean {
+  const value = /(?:^|\s)class\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i.exec(attributes);
 
-  const text = pageText(element?.[2] ?? html);
+  return (value?.[1] ?? value?.[2] ?? value?.[3] ?? "").split(/\s+/).includes("reason");
+}
+
+function rateLimitReason(page: string): string | null {
+  const html = page.replace(/<!--[\s\S]*?-->/g, " ");
+  const lowered = html.toLowerCase();
+
+  for (const tag of html.matchAll(/<([a-z][a-z0-9]*)\b([^>]*)>/gi)) {
+    const [opening, name = "", attributes = ""] = tag;
+
+    if (!hasReasonClass(attributes)) continue;
+    const start = tag.index + opening.length;
+    const end = lowered.indexOf(`</${name.toLowerCase()}`, start);
+    const text = pageText(html.slice(start, end === -1 ? undefined : end));
+
+    if (text !== "") return text.slice(0, REASON_CHARS);
+  }
+
+  const text = pageText(html);
 
   return text === "" ? null : text.slice(0, REASON_CHARS);
 }
@@ -217,7 +259,7 @@ export function createLiquipediaClient(options: LiquipediaClientOptions = {}) {
 
     if (res.status === 429) {
       const retryAfter = res.headers.get("Retry-After");
-      const html = await res.text().catch(() => "");
+      const html = await readPrefix(res, RATE_LIMIT_PAGE_BYTES);
       throw new LiquipediaRateLimitedError(
         action,
         retryAfter,
