@@ -60,6 +60,8 @@ export interface FakeLiquipediaSettings {
   images: Record<string, string>;
   /** Answer every request with HTTP 429, as Liquipedia answered the Worker on 2 December. */
   rateLimit: { retryAfter: string | null } | null;
+  /** Never answer, as one request did right after the first pause on 3 December. */
+  timeout: boolean;
 }
 
 export interface LiquipediaRequest {
@@ -87,7 +89,12 @@ export function fakeLiquipedia({
 
   const requests: LiquipediaRequest[] = [];
 
-  const settings: FakeLiquipediaSettings = { latencyMs: 0, images: {}, rateLimit: null };
+  const settings: FakeLiquipediaSettings = {
+    latencyMs: 0,
+    images: {},
+    rateLimit: null,
+    timeout: false,
+  };
 
   const titlesOf = (params: URLSearchParams) => (params.get("titles") ?? "").split("|");
 
@@ -144,6 +151,10 @@ export function fakeLiquipedia({
     const params = new URL(String(input)).searchParams;
     requests.push({ params, at: clock.now() });
     clock.advance(settings.latencyMs);
+
+    if (settings.timeout) {
+      throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+    }
 
     return respond(params);
   };

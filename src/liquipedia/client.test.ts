@@ -10,6 +10,7 @@ import {
   LiquipediaHttpError,
   LiquipediaRateLimitedError,
   LiquipediaResponseError,
+  LiquipediaTimeoutError,
 } from "./client";
 
 function fakeFetch(respond: () => Response) {
@@ -157,7 +158,7 @@ describe("createLiquipediaClient", () => {
     ["a value no date can hold", "1e300", null],
     ["more seconds than a date can hold", "9".repeat(20), null],
   ])(
-    "keeps the Retry-After and body of a 429 so the log says how long to wait, given %s",
+    "keeps the Retry-After and reason of a 429 so the log says how long to wait, given %s",
     async (_form, header, expected) => {
       const limited = fakeFetch(
         () =>
@@ -177,11 +178,53 @@ describe("createLiquipediaClient", () => {
 
       await expect(call).rejects.toMatchObject({
         status: 429,
+        retryAfter: header,
         retryAfterMs: expected,
-        body: "Too many requests",
+        reason: "Too many requests",
       });
     },
   );
+
+  const RATE_LIMITED_PAGE_START =
+    '<!DOCTYPE HTML><title>Rate Limited - Liquipedia</title><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><style type=text/css>body{margin:40px auto;max-width:700px;line-height:1.6;font-size:18px;color:#444;padding:0 10px}h1{line-height:1.2}.reason{display:none}</style>';
+
+  it.each([
+    ["a quoted class", '<div class="reason">\n  Too many requests\n  from this IP.  </div>'],
+    [
+      "an unquoted class beside others",
+      "<p class=small reason>Too many requests <b>from this IP.</b></p>",
+    ],
+  ])(
+    "logs the .reason text from Liquipedia's Rate Limited page, not its styles, given %s",
+    async (_markup, reasonElement) => {
+      const page = `${RATE_LIMITED_PAGE_START}<h1>Rate Limited</h1><p>Please slow down.</p>${reasonElement}`;
+      const limited = fakeFetch(() => new Response(page, { status: 429 })).fetchImpl;
+
+      const call = createLiquipediaClient({ fetch: limited, wait: noWait })
+        .startRun(unlimited)
+        .fetchRevisions(["MR Ignite/2026/Grand Finals"]);
+
+      await expect(call).rejects.toMatchObject({ reason: "Too many requests from this IP." });
+    },
+  );
+
+  it("times out reading a body that stalls, as a timeout rather than a parse failure", async () => {
+    const stalled = new ReadableStream({
+      start(controller) {
+        controller.error(
+          new DOMException("The operation was aborted due to timeout", "TimeoutError"),
+        );
+      },
+    });
+
+    const { fetchImpl } = fakeFetch(() => new Response(stalled, { status: 200 }));
+
+    const call = createLiquipediaClient({ fetch: fetchImpl, wait: noWait })
+      .startRun(unlimited)
+      .listPages("x");
+
+    await expect(call).rejects.toBeInstanceOf(LiquipediaTimeoutError);
+  });
 
   it("still reports a 429 and its Retry-After when the body breaks off", async () => {
     const broken = new ReadableStream({
@@ -199,7 +242,7 @@ describe("createLiquipediaClient", () => {
       .fetchRevisions(["MR Ignite/2026/Grand Finals"]);
 
     await expect(call).rejects.toBeInstanceOf(LiquipediaRateLimitedError);
-    await expect(call).rejects.toMatchObject({ retryAfterMs: 600_000, body: "" });
+    await expect(call).rejects.toMatchObject({ retryAfterMs: 600_000, reason: null });
   });
 
   it("rejects a response with an unexpected shape instead of trusting it", async () => {
@@ -217,6 +260,6 @@ describe("createLiquipediaClient", () => {
       .startRun(unlimited)
       .listPages("x");
 
-    await expect(call).rejects.toMatchObject({ name: "TimeoutError" });
+    await expect(call).rejects.toBeInstanceOf(LiquipediaTimeoutError);
   });
 });

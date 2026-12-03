@@ -540,8 +540,13 @@ describe("syncOnce when Liquipedia rate limits the Worker", () => {
       expect(outcome.liquipediaPausedUntil).not.toBeNull();
       expect(await readStored(day.store)).toEqual(before);
       expect(warn).toHaveBeenCalledWith(
-        "Liquipedia rate limited the sync; pausing Liquipedia requests",
-        expect.objectContaining({ action: "query", strikes: 1, retryAfterMs: null }),
+        "Pausing Liquipedia requests",
+        expect.objectContaining({
+          trigger: "rate-limited",
+          action: "query",
+          strikes: 1,
+          retryAfter: "absent",
+        }),
       );
     } finally {
       warn.mockRestore();
@@ -570,6 +575,52 @@ describe("syncOnce when Liquipedia rate limits the Worker", () => {
 
     expect(second - first).toBeGreaterThanOrEqual(waitMs);
     expect(second - first).toBeLessThan(waitMs + CRON_SLACK);
+  });
+
+  it("logs the Retry-After Liquipedia sent, so a present header reads differently from an absent one", async () => {
+    const day = await rateLimitedDay("900");
+    const warn = vi.spyOn(console, "warn");
+
+    try {
+      await day.sync();
+
+      expect(warn).toHaveBeenCalledWith(
+        "Pausing Liquipedia requests",
+        expect.objectContaining({ retryAfter: "900", retryAfterMs: 900_000 }),
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("pauses after a request that never answers, as one did on 3 December, and counts it with later 429s", async () => {
+    const day = matchDay();
+    await day.sync();
+    day.liquipedia.settings.timeout = true;
+    const warn = vi.spyOn(console, "warn");
+
+    try {
+      const outcome = await day.sync();
+
+      expect(outcome.liquipediaPausedUntil).not.toBeNull();
+      expect(warn).toHaveBeenCalledWith(
+        "Pausing Liquipedia requests",
+        expect.objectContaining({ trigger: "timeout", action: "query", strikes: 1 }),
+      );
+
+      day.liquipedia.settings.timeout = false;
+      day.liquipedia.settings.rateLimit = { retryAfter: null };
+      const [first = 0, ...rest] = await attemptTimes(day, 4);
+
+      expect(rest).toEqual([]);
+      expect(first).toBeGreaterThan(0);
+      expect(warn).toHaveBeenLastCalledWith(
+        "Pausing Liquipedia requests",
+        expect.objectContaining({ trigger: "rate-limited", strikes: 2 }),
+      );
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it("fails rather than saving an empty site when the limit hits before any snapshot exists", async () => {

@@ -26,14 +26,52 @@ export class LiquipediaRateLimitedError extends LiquipediaHttpError {
   override name = "LiquipediaRateLimitedError";
   constructor(
     action: string,
+    readonly retryAfter: string | null,
     readonly retryAfterMs: number | null,
-    readonly body: string,
+    readonly reason: string | null,
   ) {
     super(429, action);
   }
 }
 
-const RATE_LIMIT_BODY_CHARS = 300;
+export class LiquipediaTimeoutError extends Error {
+  override name = "LiquipediaTimeoutError";
+  constructor(readonly action: string) {
+    super(`Liquipedia didn't answer ${action} in time`);
+  }
+}
+
+const REASON_CHARS = 300;
+
+function pageText(html: string): string {
+  return html
+    .replace(/<(style|script)\b[\s\S]*?<\/\1>/gi, " ")
+    .replace(/<[^>]*>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function rateLimitReason(html: string): string | null {
+  const element =
+    /<([a-z][a-z0-9]*)\b[^>]*\bclass\s*=\s*["']?[^"'>]*\breason\b[^>]*>([\s\S]*?)<\/\1>/i.exec(
+      html,
+    );
+
+  const text = pageText(element?.[2] ?? html);
+
+  return text === "" ? null : text.slice(0, REASON_CHARS);
+}
+
+async function failOnTimeout<T>(action: string, work: Promise<T>): Promise<T> {
+  try {
+    return await work;
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "TimeoutError") {
+      throw new LiquipediaTimeoutError(action);
+    }
+    throw error;
+  }
+}
 
 function parseRetryAfter(header: string | null, now: number): number | null {
   if (header === null) return null;
@@ -168,24 +206,28 @@ export function createLiquipediaClient(options: LiquipediaClientOptions = {}) {
 
     const url = `${LIQUIPEDIA_API}?${new URLSearchParams({ format: "json", formatversion: "2", ...params })}`;
 
-    const res = await doFetch(url, {
-      headers: { "User-Agent": LIQUIPEDIA_USER_AGENT, "Accept-Encoding": "gzip" },
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    const res = await failOnTimeout(
+      action,
+      doFetch(url, {
+        headers: { "User-Agent": LIQUIPEDIA_USER_AGENT, "Accept-Encoding": "gzip" },
+        signal: AbortSignal.timeout(timeoutMs),
+      }),
+    );
 
     if (res.status === 429) {
-      const retryAfterMs = parseRetryAfter(res.headers.get("Retry-After"), now());
-      const body = await res.text().catch(() => "");
+      const retryAfter = res.headers.get("Retry-After");
+      const html = await res.text().catch(() => "");
       throw new LiquipediaRateLimitedError(
         action,
-        retryAfterMs,
-        body.slice(0, RATE_LIMIT_BODY_CHARS),
+        retryAfter,
+        parseRetryAfter(retryAfter, now()),
+        rateLimitReason(html),
       );
     }
 
     if (!res.ok) throw new LiquipediaHttpError(res.status, action);
 
-    const body: unknown = await res.json();
+    const body: unknown = await failOnTimeout(action, res.json());
     const apiError = ApiErrorSchema.safeParse(body);
 
     if (apiError.success)
