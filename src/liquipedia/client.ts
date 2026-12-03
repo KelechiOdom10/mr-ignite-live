@@ -69,6 +69,7 @@ async function failOnTimeout<T>(action: string, work: Promise<T>): Promise<T> {
     if (error instanceof DOMException && error.name === "TimeoutError") {
       throw new LiquipediaTimeoutError(action);
     }
+
     throw error;
   }
 }
