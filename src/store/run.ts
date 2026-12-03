@@ -1,5 +1,9 @@
 import type { Snapshot, StoredSnapshot } from "@/domain/model";
-import { type LiquipediaClient, LiquipediaRateLimitedError } from "@/liquipedia/client";
+import {
+  type LiquipediaClient,
+  LiquipediaRateLimitedError,
+  LiquipediaTimeoutError,
+} from "@/liquipedia/client";
 import type { MrvlClient } from "@/mrvl/client";
 
 import { refreshHeroMatrix } from "./heroMatrix";
@@ -60,6 +64,19 @@ const NO_LIQUIPEDIA_CHANGES: LiquipediaChanges = {
   deferred: [],
 };
 
+function slowDownDetails(error: LiquipediaRateLimitedError | LiquipediaTimeoutError) {
+  if (error instanceof LiquipediaTimeoutError) return { trigger: "timeout", action: error.action };
+
+  return {
+    trigger: "rate-limited",
+    action: error.action,
+    retryAfterPresent: error.retryAfter !== null,
+    retryAfter: error.retryAfter ?? "absent",
+    retryAfterMs: error.retryAfterMs,
+    reason: error.reason,
+  };
+}
+
 async function liquipediaOrBackOff(
   deps: SyncDeps,
   prev: StoredSnapshot,
@@ -76,15 +93,15 @@ async function liquipediaOrBackOff(
 
     return { changes, pausedUntil: null };
   } catch (error) {
-    if (!(error instanceof LiquipediaRateLimitedError)) throw error;
+    if (!(error instanceof LiquipediaRateLimitedError || error instanceof LiquipediaTimeoutError))
+      throw error;
     const now = deps.now();
     const latest = await readLiquipediaBackoff(deps.store);
-    const next = nextLiquipediaBackoff(latest, now, error.retryAfterMs);
+    const retryAfterMs = error instanceof LiquipediaRateLimitedError ? error.retryAfterMs : null;
+    const next = nextLiquipediaBackoff(latest, now, retryAfterMs);
     await writeLiquipediaBackoff(deps.store, next, now);
-    console.warn("Liquipedia rate limited the sync; pausing Liquipedia requests", {
-      action: error.action,
-      retryAfterMs: error.retryAfterMs,
-      body: error.body,
+    console.warn("Pausing Liquipedia requests", {
+      ...slowDownDetails(error),
       strikes: next.strikes,
       pausedUntil: new Date(next.until).toISOString(),
     });

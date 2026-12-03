@@ -13,7 +13,7 @@ export class LiquipediaPausedError extends Error {
   override name = "LiquipediaPausedError";
   constructor(readonly until: number) {
     super(
-      `Liquipedia rate limited us before a first snapshot existed; retrying after ${new Date(until).toISOString()}`,
+      `Liquipedia requests are paused before a first snapshot exists; retrying after ${new Date(until).toISOString()}`,
     );
   }
 }
