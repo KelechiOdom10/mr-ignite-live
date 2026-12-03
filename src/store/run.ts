@@ -1,10 +1,22 @@
 import type { Snapshot, StoredSnapshot } from "@/domain/model";
-import type { LiquipediaClient } from "@/liquipedia/client";
+import { type LiquipediaClient, LiquipediaRateLimitedError } from "@/liquipedia/client";
 import type { MrvlClient } from "@/mrvl/client";
 
 import { refreshHeroMatrix } from "./heroMatrix";
 import type { KvStore } from "./kv";
-import { applyLiquipedia, emptyStored, nextStored, toSnapshot } from "./plan";
+import {
+  LiquipediaPausedError,
+  nextLiquipediaBackoff,
+  readLiquipediaBackoff,
+  writeLiquipediaBackoff,
+} from "./liquipediaBackoff";
+import {
+  applyLiquipedia,
+  emptyStored,
+  type LiquipediaChanges,
+  nextStored,
+  toSnapshot,
+} from "./plan";
 import { fetchLiquipediaChanges, readStored, writeStored } from "./snapshot";
 import {
   fetchStatsChanges,
@@ -38,6 +50,47 @@ export interface SyncOutcome {
   removedPages: number;
   newTeams: number;
   updatedStats: number;
+  liquipediaPausedUntil: string | null;
+}
+
+const NO_LIQUIPEDIA_CHANGES: LiquipediaChanges = {
+  updates: {},
+  removed: [],
+  teams: {},
+  deferred: [],
+};
+
+async function liquipediaOrBackOff(
+  deps: SyncDeps,
+  prev: StoredSnapshot,
+): Promise<{ changes: LiquipediaChanges; pausedUntil: number | null }> {
+  try {
+    const changes = await fetchLiquipediaChanges({
+      liquipedia: deps.liquipedia.startRun({
+        maxRequests: LIQUIPEDIA_REQUESTS_PER_RUN,
+        deadlineAt: deps.now() + LIQUIPEDIA_RUN_WINDOW_MS,
+      }),
+      store: deps.store,
+      prev,
+    });
+
+    return { changes, pausedUntil: null };
+  } catch (error) {
+    if (!(error instanceof LiquipediaRateLimitedError)) throw error;
+    const now = deps.now();
+    const latest = await readLiquipediaBackoff(deps.store);
+    const next = nextLiquipediaBackoff(latest, now, error.retryAfterMs);
+    await writeLiquipediaBackoff(deps.store, next, now);
+    console.warn("Liquipedia rate limited the sync; pausing Liquipedia requests", {
+      action: error.action,
+      retryAfterMs: error.retryAfterMs,
+      body: error.body,
+      strikes: next.strikes,
+      pausedUntil: new Date(next.until).toISOString(),
+    });
+
+    return { changes: NO_LIQUIPEDIA_CHANGES, pausedUntil: next.until };
+  }
 }
 
 async function statsOrNothing(deps: SyncDeps, stored: StoredSnapshot): Promise<StatsChanges> {
@@ -67,16 +120,16 @@ async function heroMatrixOrNothing(deps: SyncDeps): Promise<void> {
 
 export async function syncOnce(deps: SyncDeps): Promise<SyncOutcome> {
   const { store } = deps;
-  const prev = (await readStored(store)) ?? emptyStored();
+  const stored = await readStored(store);
+  const prev = stored ?? emptyStored();
+  const backoff = await readLiquipediaBackoff(store);
 
-  const liquipedia = await fetchLiquipediaChanges({
-    liquipedia: deps.liquipedia.startRun({
-      maxRequests: LIQUIPEDIA_REQUESTS_PER_RUN,
-      deadlineAt: deps.now() + LIQUIPEDIA_RUN_WINDOW_MS,
-    }),
-    store,
-    prev,
-  });
+  const { changes: liquipedia, pausedUntil } =
+    backoff && deps.now() < backoff.until
+      ? { changes: NO_LIQUIPEDIA_CHANGES, pausedUntil: backoff.until }
+      : await liquipediaOrBackOff(deps, prev);
+
+  if (pausedUntil !== null && stored === null) throw new LiquipediaPausedError(pausedUntil);
 
   const stats = await statsOrNothing(deps, applyLiquipedia(prev, liquipedia));
 
@@ -106,5 +159,6 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncOutcome> {
     removedPages: liquipedia.removed.length,
     newTeams: Object.keys(liquipedia.teams).length,
     updatedStats: stats.updated.length,
+    liquipediaPausedUntil: pausedUntil === null ? null : new Date(pausedUntil).toISOString(),
   };
 }
