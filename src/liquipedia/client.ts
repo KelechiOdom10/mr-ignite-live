@@ -26,14 +26,95 @@ export class LiquipediaRateLimitedError extends LiquipediaHttpError {
   override name = "LiquipediaRateLimitedError";
   constructor(
     action: string,
+    readonly retryAfter: string | null,
     readonly retryAfterMs: number | null,
-    readonly body: string,
+    readonly reason: string | null,
   ) {
     super(429, action);
   }
 }
 
-const RATE_LIMIT_BODY_CHARS = 300;
+export class LiquipediaTimeoutError extends Error {
+  override name = "LiquipediaTimeoutError";
+  constructor(readonly action: string) {
+    super(`Liquipedia didn't answer ${action} in time`);
+  }
+}
+
+const REASON_CHARS = 300;
+const RATE_LIMIT_PAGE_BYTES = 16_384;
+
+async function readPrefix(res: Response, maxBytes: number): Promise<string> {
+  const reader = res.body?.getReader();
+
+  if (!reader) return "";
+  const decoder = new TextDecoder();
+  let text = "";
+  let bytes = 0;
+
+  try {
+    while (bytes < maxBytes) {
+      const { done, value } = await reader.read();
+
+      if (done) break;
+      const kept = value.subarray(0, maxBytes - bytes);
+      bytes += kept.byteLength;
+      text += decoder.decode(kept, { stream: true });
+    }
+
+    return text;
+  } catch {
+    return text;
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
+function pageText(html: string): string {
+  return html
+    .replace(/<(style|script)\b[^>]*>[^<]*(?:<(?!\/\1)[^<]*)*<\/\1>/gi, " ")
+    .replace(/<[^>]*>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function hasReasonClass(attributes: string): boolean {
+  const value = /(?:^|\s)class\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i.exec(attributes);
+
+  return (value?.[1] ?? value?.[2] ?? value?.[3] ?? "").split(/\s+/).includes("reason");
+}
+
+function rateLimitReason(page: string): string | null {
+  const html = page.replace(/<!--[\s\S]*?-->/g, " ");
+  const lowered = html.toLowerCase();
+
+  for (const tag of html.matchAll(/<([a-z][a-z0-9]*)\b([^>]*)>/gi)) {
+    const [opening, name = "", attributes = ""] = tag;
+
+    if (!hasReasonClass(attributes)) continue;
+    const start = tag.index + opening.length;
+    const end = lowered.indexOf(`</${name.toLowerCase()}`, start);
+    const text = pageText(html.slice(start, end === -1 ? undefined : end));
+
+    if (text !== "") return text.slice(0, REASON_CHARS);
+  }
+
+  const text = pageText(html);
+
+  return text === "" ? null : text.slice(0, REASON_CHARS);
+}
+
+async function failOnTimeout<T>(action: string, work: Promise<T>): Promise<T> {
+  try {
+    return await work;
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "TimeoutError") {
+      throw new LiquipediaTimeoutError(action);
+    }
+
+    throw error;
+  }
+}
 
 function parseRetryAfter(header: string | null, now: number): number | null {
   if (header === null) return null;
@@ -168,24 +249,28 @@ export function createLiquipediaClient(options: LiquipediaClientOptions = {}) {
 
     const url = `${LIQUIPEDIA_API}?${new URLSearchParams({ format: "json", formatversion: "2", ...params })}`;
 
-    const res = await doFetch(url, {
-      headers: { "User-Agent": LIQUIPEDIA_USER_AGENT, "Accept-Encoding": "gzip" },
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    const res = await failOnTimeout(
+      action,
+      doFetch(url, {
+        headers: { "User-Agent": LIQUIPEDIA_USER_AGENT, "Accept-Encoding": "gzip" },
+        signal: AbortSignal.timeout(timeoutMs),
+      }),
+    );
 
     if (res.status === 429) {
-      const retryAfterMs = parseRetryAfter(res.headers.get("Retry-After"), now());
-      const body = await res.text().catch(() => "");
+      const retryAfter = res.headers.get("Retry-After");
+      const html = await readPrefix(res, RATE_LIMIT_PAGE_BYTES);
       throw new LiquipediaRateLimitedError(
         action,
-        retryAfterMs,
-        body.slice(0, RATE_LIMIT_BODY_CHARS),
+        retryAfter,
+        parseRetryAfter(retryAfter, now()),
+        rateLimitReason(html),
       );
     }
 
     if (!res.ok) throw new LiquipediaHttpError(res.status, action);
 
-    const body: unknown = await res.json();
+    const body: unknown = await failOnTimeout(action, res.json());
     const apiError = ApiErrorSchema.safeParse(body);
 
     if (apiError.success)
